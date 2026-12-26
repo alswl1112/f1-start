@@ -112,6 +112,8 @@ ol.rank{list-style:none;margin:0;padding:0}
 .rank .n small{color:var(--mute);font-weight:500;margin-left:6px}
 .rank .t{font-family:"Titillium Web",sans-serif;font-weight:700;font-size:18px}
 .empty{color:var(--mute);font-size:14px;padding:12px 0}
+.net{margin:-6px 0 14px;font-size:13px;color:#7fd99a}
+.net.off{color:#ff9a7a}
 .scale div{display:grid;grid-template-columns:96px minmax(0,1fr);gap:10px;align-items:center;margin:8px 0;font-size:14px}
 .scale i{display:block;height:10px;border-radius:5px;background:var(--red)}
 .mine{display:flex;gap:24px;flex-wrap:wrap;margin-bottom:16px}
@@ -122,6 +124,7 @@ ol.rank{list-style:none;margin:0;padding:0}
   <div class="card">
     <h2>순위표</h2>
     <p class="note">모든 판의 5라운드 평균 기록 순이에요. 위에서 5등까지 보여요.</p>
+    <p class="net"></p>
     <ol class="rank" id="rank"></ol>
   </div>
   <div class="card">
@@ -168,6 +171,7 @@ td:last-child{text-align:right}
       <button class="sbtn" id="csv" type="button">CSV 저장</button>
       <button class="sbtn danger" id="wipe" type="button">전체 삭제</button>
     </div>
+    <p class="net"></p>
     <div class="stats"><span>전체 판수<b id="sGames">0</b></span><span>참가 학생<b id="sStudents">0</b></span><span>1등 평균<b id="sTop">–</b></span></div>
     <div class="scroll">
       <table>
@@ -192,14 +196,86 @@ const grade=ms=>ms<200?'F1 드라이버급':ms<250?'매우 빠름':ms<300?'빠�
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const pad=n=>String(n).padStart(2,'0');
 const when=t=>{const d=new Date(t);return `${d.getMonth()+1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`};
+const lsGet=(k,d)=>{try{const v=JSON.parse(localStorage.getItem(k));return v??d}catch(e){return d}};
+const lsSet=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}};
 
 /* storage: every game is one record, kept in this browser */
-let records=[];
-function load(){try{const v=JSON.parse(localStorage.getItem(KEY));records=Array.isArray(v)?v.filter(r=>r&&r.id&&Number(r.avg)>0):[]}catch(e){records=[]}}
-function store(){try{localStorage.setItem(KEY,JSON.stringify(records))}catch(e){}}
+/* ===== 구글 시트 연결 주소 =====
+   Apps Script 웹 앱 주소(https://script.google.com/macros/s/.../exec)를 따옴표 안에 넣으세요.
+   비워 두면 기록은 이 컴퓨터에만 저장돼요. */
+const SHEET_URL='https://script.google.com/macros/s/AKfycbw45ZfUKLOtm-c2rf66nvHl5oxrHVblVzxvN_JfgQVgKDEQQ8OQN-d7u6gR6v-FuRq5/exec';
+const ONLINE=/^https:\/\/script\.google\.com\/.+\/exec$/.test(SHEET_URL.trim());
+const CACHE='f1rt-cache', PEND='f1rt-pending';
+const arr=k=>{const v=lsGet(k,[]);return Array.isArray(v)?v:[]};
+const valid=r=>r&&r.id&&/^\d{5}$/.test(String(r.sid))&&Number(r.avg)>0;
+let records=[],remote=[],pending=[],net={ok:null,at:0,busy:false};
+function load(){
+  if(ONLINE){
+    remote=arr(CACHE);pending=arr(PEND);
+    const ids=new Set(remote.map(r=>r.id));
+    records=remote.concat(pending.filter(p=>!ids.has(p.id))).filter(valid);
+  }else records=arr(KEY).filter(valid);
+  records=records.map(r=>({...r,sid:String(r.sid),name:String(r.name)}));
+}
+/* records made on this computer before the sheet was connected go up once */
+if(ONLINE&&!lsGet('f1rt-migrated',false)){
+  const p=arr(PEND),ids=new Set(p.map(r=>r.id));
+  lsSet(PEND,p.concat(arr(KEY).filter(r=>valid(r)&&!ids.has(r.id))));lsSet('f1rt-migrated',true);
+}
 load();
-addEventListener('storage',e=>{if(e.key===KEY){load();renderAll()}});
+addEventListener('storage',e=>{if([KEY,CACHE,PEND].includes(e.key)){load();renderAll()}});
 const sorted=()=>[...records].sort((a,b)=>a.avg-b.avg||a.at-b.at);
+
+async function call(body){
+  net.busy=true;status();
+  try{
+    const res=await fetch(SHEET_URL.trim(),body?{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(body)}:{cache:'no-store'});
+    const j=await res.json();
+    if(!j||!j.ok||!Array.isArray(j.records))throw new Error((j&&j.error)||'bad');
+    lsSet(CACHE,j.records.filter(valid));net.ok=true;net.at=Date.now();return true;
+  }catch(e){net.ok=false;return false}
+  finally{net.busy=false;load();renderAll();status()}
+}
+async function sync(){
+  if(!ONLINE||net.busy)return;
+  const sent=arr(PEND);
+  if(!sent.length){await call(null);return}
+  if(await call({action:'add',records:sent})){
+    const ids=new Set(sent.map(r=>r.id));
+    lsSet(PEND,arr(PEND).filter(p=>!ids.has(p.id)));load();renderAll();status();
+  }
+}
+function addRecord(rec){
+  if(ONLINE){lsSet(PEND,arr(PEND).concat([rec]));load();sync()}
+  else{lsSet(KEY,arr(KEY).concat([rec]));load()}
+}
+async function removeRecord(id){
+  lsSet(PEND,arr(PEND).filter(p=>p.id!==id));
+  if(ONLINE){if(!await call({action:'delete',key:ADMIN,id}))flash('연결이 안 돼서 지우지 못했어요. 잠시 뒤 다시 해 주세요.')}
+  else{lsSet(KEY,arr(KEY).filter(r=>r.id!==id));load()}
+  renderAll();
+}
+async function wipeAll(){
+  lsSet(PEND,[]);
+  if(ONLINE){if(!await call({action:'wipe',key:ADMIN}))flash('연결이 안 돼서 지우지 못했어요. 잠시 뒤 다시 해 주세요.')}
+  else{lsSet(KEY,[]);load()}
+  renderAll();
+}
+let flashMsg='',flashT=0;
+function flash(t){flashMsg=t;clearTimeout(flashT);flashT=setTimeout(()=>{flashMsg='';status()},6000);status()}
+function status(){
+  const n=arr(PEND).length;
+  let t;
+  if(flashMsg)t=flashMsg;
+  else if(!ONLINE)t='기록은 이 컴퓨터에만 저장돼요.';
+  else if(net.busy&&net.ok===null)t='온라인 순위표를 불러오는 중…';
+  else if(net.ok===false)t=`인터넷 연결이 안 돼요. 기록은 이 컴퓨터에 보관했다가 연결되면 올려요${n?` (대기 ${n}판)`:''}.`;
+  else t=`온라인 순위표 · 모든 컴퓨터의 기록이 모여요${n?` (올리는 중 ${n}판)`:''}.`;
+  document.querySelectorAll('.net').forEach(el=>{el.textContent=t;el.classList.toggle('off',ONLINE&&net.ok===false||!!flashMsg)});
+}
+setInterval(()=>{if(!['lighting','holding','go'].includes(state)&&!document.hidden)sync()},15000);
+addEventListener('online',()=>sync());
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)sync()});
 
 function beep(f,d){
   if(!soundOn)return;
@@ -272,7 +348,7 @@ function endGame(){
   const avg=Math.round(results.reduce((a,b)=>a+b.ms,0)/results.length);
   const pens=results.filter(r=>r.pen).length;
   const rec={id:Date.now().toString(36)+Math.random().toString(36).slice(2,6),sid:me.sid,name:me.name,avg,pens,rounds:results.map(r=>r.ms),at:Date.now()};
-  load();records.push(rec);store();
+  addRecord(rec);
   const place=sorted().findIndex(r=>r.id===rec.id)+1;
   say(`${esc(me.name)}님 평균 <span class="num">${fmt(avg)}초</span>${grade(avg)} · 전체 ${place}등`,pens?`부정출발 ${pens}회 포함`:'부정출발 없이 완주!');
   renderAll(rec.id);save();
@@ -338,12 +414,12 @@ $('q').addEventListener('input',renderAdmin);
 $('arows').addEventListener('click',e=>{
   const b=e.target.closest('[data-del]');if(!b)return;
   if(!arm('del:'+b.dataset.del,b,'정말 삭제?'))return;
-  load();records=records.filter(r=>r.id!==b.dataset.del);store();renderAll();
+  b.disabled=true;removeRecord(b.dataset.del);
 });
 const wipe=$('wipe');wipe.dataset.label='전체 삭제';
 wipe.onclick=()=>{
   if(!arm('wipe',wipe,'모든 기록 삭제?'))return;
-  records=[];store();disarm();renderAll();
+  disarm();wipeAll();
 };
 $('csv').onclick=()=>{
   const rows=[['순위','학번','이름','평균(초)','1R','2R','3R','4R','5R','부정출발','일시']].concat(sorted().map((r,i)=>[i+1,r.sid,r.name,fmt(r.avg),...[0,1,2,3,4].map(k=>r.rounds&&r.rounds[k]!=null?fmt(r.rounds[k]):''),r.pens||0,new Date(r.at).toLocaleString('ko-KR')]));
@@ -362,6 +438,7 @@ function boot(d){
   toLogin();
 }
 window.claude?.hot?.ready?window.claude.hot.ready(boot):boot(window.claude?.hot?.data??{});
+status();sync();
 }
 </script>
 </body>
